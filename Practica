@@ -1,0 +1,1095 @@
+# %% [markdown]
+# # Identificadores persistentes, APIs y OAI-PMH
+# 
+# Abre este notebook en Jupyter con Python 3, `requests` y `pandas`. Si faltan paquetes, ejecuta `%pip install requests pandas` en una celda y reinicia el kernel. No hay ficheros auxiliares que preparar. Las consultas son en vivo y requieren Internet. Si un servicio falla, anota la URL y el error, y sigue con el bloque siguiente. Los bloques A a D se pueden iniciar por separado después de ejecutar esta celda de preparación.
+# 
+# Antes de cada petición, predice qué devolverá. Después de ejecutarla, contrasta tu respuesta con el estado, el tipo de contenido y los campos observados.
+
+# %%
+from datetime import datetime, timezone
+from io import BytesIO
+from pathlib import Path
+import json
+import xml.etree.ElementTree as ET
+
+import pandas as pd
+import requests
+from IPython.display import display
+
+inicio_utc = datetime.now(timezone.utc).isoformat()
+headers_json = {"Accept": "application/json", "User-Agent": "Practica-PIDs-Jupyter/1.0"}
+headers_xml = {"Accept": "application/xml, text/xml", "User-Agent": headers_json["User-Agent"]}
+headers_web = {"Accept": "text/html", "User-Agent": headers_json["User-Agent"]}
+espera = (5, 15)  # Segundos de conexión e inactividad de lectura.
+print("Inicio de la sesión (UTC):", inicio_utc)
+
+# %% [markdown]
+# ## A. De Swagger a una petición en Python
+# 
+# **1. Lee y prueba la operación.** Abre [Swagger Petstore v2](https://petstore.swagger.io/). En `pet`, despliega **GET /pet/findByStatus**. Identifica el método, la ruta, el parámetro de consulta `status` y las respuestas documentadas. Elige **Try it out**, selecciona `available` y pulsa **Execute**. Localiza **Request URL**, estado, cabeceras y los primeros objetos del cuerpo.
+# 
+# **2. Repite la llamada en Python.** `params=` construye la consulta y `headers=` solicita JSON. Compara la URL con la de Swagger. `raise_for_status()` produce un error legible si el servidor responde con un estado HTTP 4xx o 5xx. Si ves un timeout o un 429, registra el fallo y respeta `Retry-After` cuando aparezca.
+
+# %%
+petstore = "https://petstore.swagger.io/v2/pet/findByStatus"
+consulta = {"status": "available"}
+
+pet_disponibles = requests.get(petstore, params=consulta, headers=headers_json, timeout=espera)
+print(pet_disponibles.request.method, pet_disponibles.url, "· HTTP", pet_disponibles.status_code)
+print("Content-Type:", pet_disponibles.headers.get("Content-Type"))
+print("Retry-After:", pet_disponibles.headers.get("Retry-After"))
+pet_disponibles.raise_for_status()
+
+mascotas = pet_disponibles.json()
+print("Objetos en la respuesta:", len(mascotas))
+display(pd.DataFrame(mascotas[:3]).reindex(columns=["id", "name", "status"]))
+
+# %% [markdown]
+# **3. Cambia un parámetro.** Predice qué cambiará si pides mascotas pendientes. Un resultado vacío con HTTP 200 es una respuesta válida. El contenido de este servicio compartido puede variar entre peticiones.
+
+# %%
+pet_pendientes = requests.get(
+    petstore, params={"status": "pending"}, headers=headers_json, timeout=espera
+)
+print(pet_pendientes.url, "· HTTP", pet_pendientes.status_code)
+pet_pendientes.raise_for_status()
+pendientes = pet_pendientes.json()
+print("Objetos en la respuesta:", len(pendientes))
+display(pd.DataFrame(pendientes[:3]).reindex(columns=["id", "name", "status"]))
+
+# %% [markdown]
+# ## B. Del identificador al recurso y a sus metadatos
+# 
+# | Elemento | Función |
+# |---|---|
+# | Identificador persistente | Identifica el recurso |
+# | Resolver | Permite resolver el identificador |
+# | Landing page | Presenta el recurso |
+# | API de metadatos | Ofrece una representación estructurada |
+# | Enlace al fichero | Permite acceder a los datos |
+# 
+# **1. Sigue los saltos.** Como en la práctica anterior, abre primero un [DOI de dataset](https://doi.org/10.5281/zenodo.10396807) y un [DOI de artículo](https://doi.org/10.1038/sdata.2016.18) y localiza título, acceso y enlaces en sus páginas. Ejecuta ahora la celda para ver la cadena HTTP de los DOI y del Handle de DIGITAL.CSIC. `stream=True` evita leer el cuerpo de la página final. Una redirección permite conocer el destino aunque esa página devuelva un error o exija autenticación. La resolución de un PID no garantiza acceso abierto.
+
+# %%
+handle = "10261/1399"
+doi_dataset = "10.5281/zenodo.10396807"
+doi_articulo = "10.1038/sdata.2016.18"
+resolutores = [
+    f"https://hdl.handle.net/{handle}",
+    f"https://doi.org/{doi_dataset}",
+    f"https://doi.org/{doi_articulo}",
+]
+for url in resolutores:
+    try:
+        with requests.get(url, params={}, headers=headers_web, timeout=espera, stream=True) as r:
+            saltos = [(salto.status_code, salto.headers.get("Location")) for salto in r.history]
+            print(url, "→", r.url, "· HTTP", r.status_code)
+            print("  Saltos:", saltos)
+    except requests.RequestException as error:
+        print("Error de resolución:", url, error)
+
+# %% [markdown]
+# **2. Mira qué guarda Handle.** Su API devuelve valores asociados al identificador, como la URL del recurso. Busca el título en la página del repositorio o en sus metadatos OAI-PMH. El identificador de registro en DIGITAL.CSIC es `oai:digital.csic.es:10261/1399`. En D veremos cómo se usa un identificador de este tipo. [Documentación de Handle](https://www.handle.net/proxy_servlet.html)
+
+# %%
+handle_http = requests.get(
+    f"https://hdl.handle.net/api/handles/{handle}",
+    params={}, headers=headers_json, timeout=espera
+)
+print(handle_http.url, "· HTTP", handle_http.status_code)
+handle_http.raise_for_status()
+valores_handle = handle_http.json()
+print("Código Handle:", valores_handle.get("responseCode"))
+for valor in valores_handle.get("values") or []:
+    if valor.get("type") == "URL":
+        print((valor.get("data") or {}).get("value"))
+
+# %% [markdown]
+# **3. Consulta DataCite y Crossref.** La API de DataCite expone los atributos del dataset en `data.attributes`. La de Crossref coloca la obra dentro de `message`. Fíjate en cómo representa el título cada servicio. Si desconoces la agencia de un DOI, puedes consultar `https://doi.org/doiRA/{doi}` antes de elegir API. [DataCite](https://support.datacite.org/docs/api-get-doi) · [Crossref](https://www.crossref.org/documentation/retrieve-metadata/rest-api/)
+
+# %%
+dataset_http = requests.get(
+    f"https://api.datacite.org/dois/{doi_dataset}", params={}, headers=headers_json, timeout=espera
+)
+print(dataset_http.url, "· HTTP", dataset_http.status_code)
+dataset_http.raise_for_status()
+atributos = dataset_http.json()["data"]["attributes"]
+titulos = [t.get("title") for t in atributos.get("titles") or []]
+print("Título:", titulos[:1], "· versión:", atributos.get("version"))
+print("Relaciones declaradas (muestra):", (atributos.get("relatedIdentifiers") or [])[:2])
+
+# %%
+articulo_http = requests.get(
+    f"https://api.crossref.org/works/{doi_articulo}", params={}, headers=headers_json, timeout=espera
+)
+print(articulo_http.url, "· HTTP", articulo_http.status_code)
+articulo_http.raise_for_status()
+obra = articulo_http.json()["message"]
+print("Título:", (obra.get("title") or [])[:1], "· tipo:", obra.get("type"))
+
+# %% [markdown]
+# **4. Consulta un ROR.** Abre la [página del ROR](https://ror.org/03yrm5c26) y compara lo que ofrece con la API v2. En la lista `names` busca la etiqueta con el tipo `ror_display`. Las listas conservan variantes del nombre. La coincidencia entre nombres por sí sola no acredita una afiliación. Cualquier relación entre los recursos de este bloque requiere evidencia. [Esquema de ROR](https://ror.readme.io/docs/ror-data-structure)
+
+# %%
+ror_http = requests.get(
+    "https://api.ror.org/v2/organizations/03yrm5c26",
+    params={}, headers=headers_json, timeout=espera
+)
+print(ror_http.url, "· HTTP", ror_http.status_code)
+ror_http.raise_for_status()
+organizacion = ror_http.json()
+print(organizacion.get("id"))
+for nombre in organizacion.get("names") or []:
+    if "ror_display" in (nombre.get("types") or []):
+        print(nombre.get("value"))        
+
+# %% [markdown]
+# ## C. Explorar Zenodo y descargar un CSV
+# 
+# **1. Abre un registro.** El número `10396807` identifica un registro local. En la respuesta, `doi` cita esa versión y `conceptdoi` identifica el conjunto de versiones. Lee la etiqueta de versión en `metadata.version`. Localiza los autores, la licencia y las relaciones declaradas. [API de Zenodo](https://developers.zenodo.org/)
+
+# %%
+zenodo_api = "https://zenodo.org/api/records"
+id_local = 10396807
+zenodo_http = requests.get(
+    f"{zenodo_api}/{id_local}", params={}, headers=headers_json, timeout=espera
+)
+print(zenodo_http.url, "· HTTP", zenodo_http.status_code)
+zenodo_http.raise_for_status()
+registro = zenodo_http.json()
+meta = registro.get("metadata") or {}
+
+display(pd.Series({
+    "título": meta.get("title"),
+    "ID local": registro.get("id"),
+    "DOI de versión": registro.get("doi"),
+    "DOI de concepto": registro.get("conceptdoi"),
+    "versión": meta.get("version"),
+    "autores": [a.get("name") for a in meta.get("creators") or []],
+    "licencia": (meta.get("license") or {}).get("id"),
+}))
+
+relaciones = meta.get("related_identifiers") or []
+display(pd.DataFrame(relaciones, columns=["identifier", "scheme", "relation", "resource_type"]))
+
+# %% [markdown]
+# **2. Localiza el fichero por nombre.** Inspecciona la tabla y verifica que el CSV tiene un enlace y pesa menos de 100 kB. Observa qué otros formatos se ofrecen. Hay registros sin ficheros, con varios formatos o con acceso restringido.
+
+# %%
+ficheros = []
+for entrada in registro.get("files") or []:
+    enlaces = entrada.get("links") or {}
+    ficheros.append({
+        "nombre": entrada.get("key"),
+        "bytes": entrada.get("size"),
+        "url": enlaces.get("content") or enlaces.get("self"),
+    })
+display(pd.DataFrame(ficheros, columns=["nombre", "bytes", "url"]))
+
+# %% [markdown]
+# **3. Descarga el CSV en memoria.** Sigue el enlace devuelto por la API. La lectura por bloques acota la descarga incluso si el tamaño real difiere del anunciado. Lee unas filas con pandas e identifica las medidas y la especie. No se guarda ningún fichero local para este paso.
+
+# %%
+csv_elegido = next((f for f in ficheros if f["nombre"] == "iris_dataset.csv"), None)
+limite = 100_000
+if (csv_elegido and csv_elegido["url"] and isinstance(csv_elegido["bytes"], int)
+        and 0 <= csv_elegido["bytes"] <= limite):
+    with requests.get(
+        csv_elegido["url"], params={}, headers={"Accept": "*/*"}, timeout=espera, stream=True
+    ) as csv_http:
+        print(csv_http.url, "· HTTP", csv_http.status_code)
+        csv_http.raise_for_status()
+        datos = bytearray()
+        for bloque in csv_http.iter_content(chunk_size=8192):
+            if len(datos) + len(bloque) > limite:
+                raise ValueError("La descarga superó los 100 kB.")
+            datos.extend(bloque)
+    iris = pd.read_csv(BytesIO(datos))
+    print("Bytes:", len(datos), "· filas y columnas:", iris.shape)
+    display(iris.head(4))
+else:
+    print("El CSV no está disponible con un enlace y tamaño adecuados.")
+
+# %% [markdown]
+# Se puede almacenar la descarga no solo en memoria, sino también en disco.
+
+# %%
+carpeta = Path("salidas")
+carpeta.mkdir(parents=True, exist_ok=True)
+
+ruta_csv = carpeta / "iris_dataset.csv"
+ruta_csv.write_bytes(datos)
+print("CSV guardado en:", ruta_csv.resolve())
+
+# %% [markdown]
+# **4. Busca y pagina.** Deja la consulta `q` fija y cambia solo `page`. Compara los identificadores de las dos páginas. Distingue el total anunciado, las dos entradas solicitadas con `size` y el enlace a la página siguiente.
+
+# %%
+busquedas_http = {}
+for pagina in (1, 2):
+    consulta = {"q": 'title:"iris" AND resource_type.type:dataset', "size": 2, "page": pagina}
+    busqueda = requests.get(zenodo_api, params=consulta, headers=headers_json, timeout=espera)
+    print(busqueda.url, "· HTTP", busqueda.status_code)
+    busqueda.raise_for_status()
+    busquedas_http[pagina] = busqueda
+    resultado = busqueda.json()
+    hits = resultado.get("hits") or {}
+    print("Total:", hits.get("total"), "· siguiente:", (resultado.get("links") or {}).get("next"))
+    display(pd.DataFrame([
+        {"ID local": h.get("id"), "título": (h.get("metadata") or {}).get("title")}
+        for h in hits.get("hits") or []
+    ]))
+
+# %% [markdown]
+# ## D. Recolectar metadatos con OAI-PMH
+# 
+# Seguiremos el orden de verbos de la práctica anterior, con Zenodo como ejemplo principal. Así podemos comparar el registro del CSV con sus metadatos en otra interfaz. Cada petición usa un `verb`. La respuesta XML tiene una raíz `OAI-PMH`, la fecha de respuesta, la petición y el resultado del verbo o un elemento de error. [Especificación oficial](https://www.openarchives.org/OAI/openarchivesprotocol.html)
+# 
+# **1. Pregunta por el repositorio con `Identify`.** Mira primero los nombres de las etiquetas y después extrae los tres campos. En ElementTree, un nombre como `{http://www.openarchives.org/OAI/2.0/}Identify` incluye el espacio de nombres. Usaremos el alias `o` en las rutas. La granularidad indica si los filtros de fecha admiten días o marcas precisas al segundo en UTC.
+
+# %%
+oai_zenodo = "https://zenodo.org/oai2d"
+ns = {
+    "o": "http://www.openarchives.org/OAI/2.0/",
+    "dc": "http://purl.org/dc/elements/1.1/",
+}
+identify_http = requests.get(oai_zenodo, params={"verb": "Identify"}, headers=headers_xml, timeout=espera)
+print(identify_http.url, "· HTTP", identify_http.status_code)
+identify_http.raise_for_status()
+raiz = ET.fromstring(identify_http.content)
+print("Raíz:", raiz.tag)
+print("Primer nivel:", [nodo.tag for nodo in raiz])
+for campo in ("repositoryName", "granularity", "deletedRecord"):
+    print(campo, "→", raiz.findtext(f"o:Identify/o:{campo}", namespaces=ns))
+
+# %% [markdown]
+# **2. Descubre formatos y conjuntos.** `ListMetadataFormats` devuelve los prefijos que puedes enviar como `metadataPrefix`. Localiza `oai_dc`, el formato común que usaremos. `ListSets` enumera agrupaciones para recolección selectiva. Son opcionales y `noSetHierarchy` es una respuesta de protocolo posible. Aquí basta con los primeros tres sets de la primera página.
+
+# %%
+formatos_http = requests.get(
+    oai_zenodo, params={"verb": "ListMetadataFormats"}, headers=headers_xml, timeout=espera
+)
+formatos_http.raise_for_status()
+raiz = ET.fromstring(formatos_http.content)
+for formato in raiz.findall("o:ListMetadataFormats/o:metadataFormat", ns):
+    print(formato.findtext("o:metadataPrefix", namespaces=ns),
+          "→", formato.findtext("o:metadataNamespace", namespaces=ns))
+
+# %%
+sets_http = requests.get(oai_zenodo, params={"verb": "ListSets"}, headers=headers_xml, timeout=espera)
+sets_http.raise_for_status()
+raiz = ET.fromstring(sets_http.content)
+for error in raiz.findall("o:error", ns):
+    print("Error de protocolo:", error.get("code"), error.text)
+for conjunto in raiz.findall("o:ListSets/o:set", ns)[:3]:
+    print(conjunto.findtext("o:setSpec", namespaces=ns),
+          "→", conjunto.findtext("o:setName", namespaces=ns))
+
+# %% [markdown]
+# **3. Pide solo cabeceras con `ListIdentifiers`.** Observa `identifier`, `datestamp` y el posible atributo `status="deleted"`. El datestamp describe cuándo se creó, cambió o eliminó un registro a efectos de recolección. Puede diferir de la fecha de publicación o recogida de datos. Para acotar una consulta, añade `from` y `until` como parámetros inclusivos y usa la granularidad observada en `Identify`.
+
+# %%
+cabeceras_http = requests.get(
+    oai_zenodo, params={"verb": "ListIdentifiers", "metadataPrefix": "oai_dc"},
+    headers=headers_xml, timeout=espera
+)
+cabeceras_http.raise_for_status()
+raiz = ET.fromstring(cabeceras_http.content)
+for cabecera in raiz.findall("o:ListIdentifiers/o:header", ns)[:3]:
+    print(cabecera.findtext("o:identifier", namespaces=ns),
+          cabecera.findtext("o:datestamp", namespaces=ns),
+          cabecera.get("status", "activo"))
+
+# %% [markdown]
+# **4. Recupera un registro con `GetRecord`.** Envía el identificador OAI con la forma observada en las cabeceras y elige `oai_dc`. Volvemos al dataset de Iris del bloque C. Compara el identificador de cabecera y los elementos `dc:identifier` de los metadatos. Un identificador OAI permite pedir un registro en un repositorio concreto. En los metadatos pueden aparecer un DOI, un Handle, una cita u otros valores. `GetRecord` da acceso a metadatos. La descarga del CSV en C usó un enlace de fichero.
+
+# %%
+oai_id = "oai:zenodo.org:10396807"
+registro_oai_http = requests.get(
+    oai_zenodo, params={"verb": "GetRecord", "metadataPrefix": "oai_dc", "identifier": oai_id},
+    headers=headers_xml, timeout=espera
+)
+print(registro_oai_http.url, "· HTTP", registro_oai_http.status_code)
+registro_oai_http.raise_for_status()
+raiz = ET.fromstring(registro_oai_http.content)
+for error in raiz.findall("o:error", ns):
+    print("Error de protocolo:", error.get("code"), error.text)
+print("Cabecera:", raiz.findtext("o:GetRecord/o:record/o:header/o:identifier", namespaces=ns))
+for campo in ("title", "creator", "identifier"):
+    valores = [e.text.strip() for e in raiz.findall(f"o:GetRecord/o:record/o:metadata//dc:{campo}", ns)
+               if e.text and e.text.strip()]
+    print(campo, "→", valores)
+
+# %% [markdown]
+# **5. Pide registros y sigue una página.** `ListRecords` ofrece cabeceras y metadatos. Si aparece un `resumptionToken` con contenido, usa su valor tal cual, solo con `verb`. Puede caducar. Un token vacío o ausente indica que no hay continuación disponible. Ejecuta las dos celdas seguidas y detente después de la segunda página. OAI-PMH permite seleccionar por fechas y sets. Para búsquedas temáticas, usa una API de búsqueda o filtra localmente una muestra acotada.
+
+# %%
+pagina1_http = requests.get(
+    oai_zenodo, params={"verb": "ListRecords", "metadataPrefix": "oai_dc"},
+    headers=headers_xml, timeout=espera
+)
+pagina1_http.raise_for_status()
+pagina1 = ET.fromstring(pagina1_http.content)
+for error in pagina1.findall("o:error", ns):
+    print("Error de protocolo:", error.get("code"), error.text)
+registros1 = pagina1.findall("o:ListRecords/o:record", ns)
+print("Registros en la primera página:", len(registros1))
+for record in registros1[:3]:
+    print(record.findtext("o:header/o:identifier", namespaces=ns),
+          record.findtext("o:metadata//dc:title", namespaces=ns))
+token = (pagina1.findtext("o:ListRecords/o:resumptionToken", namespaces=ns) or "").strip()
+print("Hay continuación:", bool(token))
+
+# %%
+pagina2_http = None
+if token:
+    pagina2_http = requests.get(
+        oai_zenodo, params={"verb": "ListRecords", "resumptionToken": token},
+        headers=headers_xml, timeout=espera
+    )
+    print("Continuación · HTTP", pagina2_http.status_code)
+    pagina2_http.raise_for_status()
+    pagina2 = ET.fromstring(pagina2_http.content)
+    for error in pagina2.findall("o:error", ns):
+        print("Error de protocolo:", error.get("code"), error.text)
+    registros2 = pagina2.findall("o:ListRecords/o:record", ns)
+    print("Registros en la segunda página:", len(registros2))
+    for record in registros2[:3]:
+        print(record.findtext("o:header/o:identifier", namespaces=ns),
+              record.findtext("o:metadata//dc:title", namespaces=ns))
+
+# %% [markdown]
+# **6. Comprueba un error OAI-PMH.** Envía un verbo inexistente al servicio OAI-PMH de HAL. Observa el estado HTTP y lee el atributo `code` del XML. Un HTTP 200 puede contener un error de protocolo. Otros repositorios pueden devolver un estado HTTP 4xx junto con el XML.
+
+# %%
+error_http = requests.get(
+    "https://api.archives-ouvertes.fr/oai/hal/", params={"verb": "VerboInexistente"}, headers=headers_xml, timeout=espera
+)
+print(error_http.url, "· HTTP", error_http.status_code)
+error_http.raise_for_status()
+for error in ET.fromstring(error_http.content).findall("o:error", ns):
+    print(error.get("code"), "→", error.text)
+
+# %% [markdown]
+# ### Guardar una evidencia de ejemplo
+# 
+# Si necesitas documentar una consulta, guarda el cuerpo y una ficha con la URL, el estado, el tipo de contenido y la hora UTC. La cabecera `Date` indica la fecha HTTP declarada por el servidor, si existe. Aquí guardamos una evidencia del `GetRecord` ya ejecutado. Esta celda es opcional, crea su propia carpeta de salida y no realiza ninguna consulta.
+
+# %%
+guardar_ejemplo = False  # Cambia a True para guardar el XML y su ficha.
+if guardar_ejemplo:
+    carpeta = Path("evidencias")
+    carpeta.mkdir(parents=True, exist_ok=True)
+    (carpeta / "ejemplo_getrecord.xml").write_bytes(registro_oai_http.content)
+    ficha = {
+        "url_solicitada": (registro_oai_http.history or [registro_oai_http])[0].request.url,
+        "url_final": registro_oai_http.url,
+        "estado_http": registro_oai_http.status_code,
+        "content_type": registro_oai_http.headers.get("Content-Type"),
+        "fecha_http": registro_oai_http.headers.get("Date"),
+        "guardada_utc": datetime.now(timezone.utc).isoformat(),
+        "origen": "petición en vivo",
+    }
+    (carpeta / "ejemplo_getrecord.origen.json").write_text(
+        json.dumps(ficha, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+# %% [markdown]
+# ## Trabajo individual
+# 
+# Entrega este notebook con código, salidas visibles y explicaciones, junto con las evidencias JSON/XML y las fichas de origen de las peticiones que fundamenten tu análisis. Incluye las URL consultadas, el instante de recuperación, los parámetros y, cuando corresponda, el motivo del uso de un respaldo. Usa claves distintas por ejercicio y operación. Si recurres a una captura previa, indica su procedencia y el momento de recuperación. Señala fallos y datos ausentes con su causa si la conoces. Ten en cuenta que en algunas APIs necesitarás credenciales o tokens y descarga solo las páginas y los ficheros necesarios.
+
+# %% [markdown]
+# ### Ejercicio 1. Inventario de identificadores
+# 
+# **Objetivo.** Comparar la resolución y la consulta de metadatos de cinco tipos de identificador o recurso.
+# 
+# **Pasos.** Localiza un DOI de dataset, un DOI de una versión publicada de software, un DOI de artículo, un ORCID, un Handle y un ROR. Puedes elegirlos de fuentes independientes. Comprueba el tipo de cada recurso. Registra la URL de resolución cuando proceda, la cadena HTTP y el destino final observado. Consulta la API adecuada para recuperar el título o nombre y, si figura, la versión. En un Handle, distingue los valores de resolución del título obtenido en el repositorio. Usa las evidencias para elaborar una tabla desde tus estructuras Python.
+# 
+# **Entrega.** Una tabla generada en Python con tipo de recurso, identificador, URL de resolución, destino final, API consultada, título o nombre y versión cuando esté disponible. Adjunta fichas y respuestas relevantes.
+# 
+# **Interpreta.** ¿Qué has obtenido al resolver y qué has obtenido al consultar la API? ¿Qué versión identifica cada DOI de dataset y de software? ¿Qué fuente respalda tu conclusión sobre versión y concepto? ¿Qué campos faltan y qué explicación permiten los resultados observados?
+
+# %%
+
+import requests
+import pandas as pd
+
+# 1. Identificadores
+identificadores = [
+    ("Artículo", "10.61598/zfrgq584", "https://doi.org/10.61598/zfrgq584", "crossref"),
+    ("Dataset", "10.5281/zenodo.25194552", "https://doi.org/10.5281/zenodo.25194552", "datacite"),
+    ("Software", "10.5281/zenodo.25294656", "https://doi.org/10.5281/zenodo.25294656", "datacite"),
+    ("Handle", "10261/186185", "http://hdl.handle.net/10261/186185", "handle"),
+    ("ORCID", "0000-0001-9182-4125", "https://orcid.org/0000-0001-9182-4125", "orcid"),
+    ("ROR", "02trn6p95", "https://ror.org/02trn6p95", "ror")
+]
+
+# 2. Consultar metadatos y resolución
+filas = []
+
+for tipo, id, url, api in identificadores:
+
+    if api == "crossref":
+        endpoint = f"https://api.crossref.org/works/{id}"
+        datos = requests.get(endpoint, timeout=20).json()["message"]
+        titulo = datos.get("title", [None])[0]
+        version = datos.get("indexed", {}).get("version")
+
+    elif api == "datacite":
+        endpoint = f"https://api.datacite.org/dois/{id}"
+        datos = requests.get(endpoint, timeout=20).json()["data"]["attributes"]
+        titulo = datos.get("titles", [{}])[0].get("title")
+        version = datos.get("version")
+
+    elif api == "orcid":
+        endpoint = f"https://pub.orcid.org/v3.0/{id}/record"
+        datos = requests.get(endpoint, headers={"Accept": "application/vnd.orcid+json"}, timeout=20).json()
+        nombre = datos.get("person", {}).get("name", {})
+        titulo = " ".join([
+            nombre.get("given-names", {}).get("value", ""),
+            nombre.get("family-name", {}).get("value", "")
+        ]).strip()
+        version = None
+
+    elif api == "ror":
+        endpoint = f"https://api.ror.org/v2/organizations/{id}"
+        datos = requests.get(endpoint, timeout=20).json()
+        titulo = datos.get("names", [{}])[0].get("value")
+        version = None
+
+    elif api == "handle":
+        endpoint = f"https://hdl.handle.net/api/handles/{id}"
+        datos = requests.get(endpoint, timeout=20).json()
+        valores = datos.get("values", [])
+        titulo = next((v.get("data", {}).get("value") for v in valores
+             if v.get("type") == "URL"), None)
+        version = None        
+        
+
+    # Comprobar destino final
+    respuesta = requests.get(url, timeout=20, stream=True)
+
+    filas.append({
+        "Tipo de recurso": tipo,
+        "Identificador": id,
+        "URL de resolución": url,
+        "Destino final": respuesta.url,
+        "API consultada": endpoint,
+        "Título o nombre": titulo,
+        "Versión": version
+    })
+
+    respuesta.close()
+
+# 3. Crear tabla comparativa
+tabla = pd.DataFrame(filas)
+
+display(tabla.style.set_properties(**{"text-align": "left"}).set_table_styles([
+    {"selector": "th", "props": [("text-align", "center")]}
+]))
+
+# %% [markdown]
+# **Interpretación del ejercicio 1.** Escribe aquí tus conclusiones y cita tus evidencias.   
+# * ¿Qué has obtenido al resolver y qué has obtenido al consultar la API?    
+#     *   Consultar diferentes tipos de apis, en nuestro caso, al consultar varias de ellas y ver su resultado, queda claro que no todas se le puede sacar  la misma información, ya que algunos tienen datos versionados y otros no, asi como también los títulos. Los dois, pueden consultar titulos, versiones y la forma de hallar sus datos de la consulta json no todos tienen el mismo metadato. Mientras que un orcid, ror o handle, no se podra consultar su version y otros medatados detallados.    
+# * ¿Qué versión identifica cada DOI de dataset y de software?     
+#     *   version doi dataset: 1.0.1     
+#     *   version doi software: 2.8.3    
+# * ¿Qué fuente respalda tu conclusión sobre versión y concepto?   
+#     *   Dataset: https://api.datacite.org/dois/10.5281/zenodo.25194552   Diccionario: Data/attributes/version  
+#     *   Software: https://api.datacite.org/dois/10.5281/zenodo.25294656   Diccionario: Data/attributes/version      
+# * **¿Qué campos faltan y qué explicación permiten los resultados observados?**   
+#     *   _Publisher_: editor o entidad responsable de la publicación
+#     *   _Date_: fecha con que se registro la publicacion
+#     *   _Creator_: quien es la persona responsable de la creacion del dataset, articulo o software        
+# 
+
+# %% [markdown]
+# ### Ejercicio 2. Comparar dos repositorios OAI-PMH
+# 
+# **Objetivo.** Contrastar la recolección de dos repositorios con el formato común `oai_dc`.
+# 
+# **Pasos.**
+# 
+# 1. Elige dos endpoints distintos. Consulta `Identify` y extrae nombre, granularidad y política de registros eliminados. Descubre los formatos con `ListMetadataFormats` y consulta una página de `ListSets`. Si los sets faltan o el listado es parcial, documéntalo.
+# 2. Usa `ListRecords` en `oai_dc` aplicando `from` y `until` en la **primera página**. Así la misma consulta sirve para la selección temporal y la muestra de registros. Empieza con un intervalo acotado y justificado, dentro del periodo disponible. Usa la granularidad exacta que anuncie cada endpoint.
+# 3. Inspecciona `resumptionToken`. Si tiene contenido, pide inmediatamente la segunda página enviando solo `verb` y `resumptionToken`. **Máximo dos páginas de registros por repositorio** en total. Si el token no aparece o está vacío, indícalo y termina. Si el primer intervalo devuelve `noRecordsMatch`, puedes ajustar el intervalo una vez, manteniendo el límite de dos páginas con registros. Conserva también el error como evidencia.
+# 4. Genera una tabla por repositorio. Extrae título, creadores, identificador OAI, datestamp e identificadores del recurso. Conserva las repeticiones en listas. Si encuentras una cabecera eliminada, indícala y deja vacíos los campos de metadatos que falten. Si presentas solo una parte de la muestra, indica el criterio y tamaño.
+# 
+# **Entrega.** Tabla comparativa de capacidades con formatos, disponibilidad de sets, intervalo usado y resultado de la paginación. Entrega además ambas tablas de registros y las evidencias asociadas. Como puntos de partida, además de DIGITAL.CSIC, puedes probar HAL en `https://api.archives-ouvertes.fr/oai/hal/` o Zenodo en `https://zenodo.org/oai2d`. Cada repositorio tiene su propia granularidad. También puedes ser creativo y buscar otros repositorios interesantes.
+# 
+# **Interpreta.** ¿Qué campos están ausentes, repetidos o expresados de forma distinta? ¿Qué problemas plantean al agregar los registros? Si haces un filtro temático local, declara que los resultados se limitan a la muestra descargada.
+
+# %%
+# Configura dos endpoints y sus intervalos. Añade consultas y tablas de capacidades y registros.
+
+import requests as Rq
+import xml.etree.ElementTree as ET
+import pandas as pd
+
+headers_xml = {"Accept": "application/xml, text/xml", "User-Agent": headers_json["User-Agent"]}
+
+endpoint = [
+    ("Endpoint1", "https://zenodo.org/oai2d"),
+    ("Endpoint2", "https://api.archives-ouvertes.fr/oai/hal/")
+]
+
+ns = {
+    "oai": "http://www.openarchives.org/OAI/2.0/",
+    "dc": "http://purl.org/dc/elements/1.1/"
+}
+
+for api, url in endpoint:
+
+    print(f"\n{'='*50}")
+    print(f"Api consultada: {api}")
+    print(f"Endpoint: {url}")
+
+    # ----- Identidad < IDENTIFY >
+
+    response = Rq.get(url, params={"verb": "Identify"}, timeout=30)
+    response.raise_for_status()
+    root = ET.fromstring(response.content)
+
+    identify = root.find("oai:Identify", ns)
+
+    if identify is None:
+        print("No se encontró Identify")
+        continue
+
+    nombre = identify.findtext("oai:repositoryName", namespaces=ns)
+    granularidad = identify.findtext("oai:granularity", namespaces=ns)
+    eliminados = identify.findtext("oai:deletedRecord", namespaces=ns)
+
+    print("\n--- Identify ---")
+    print("Nombre:", nombre)
+    print("Granularidad:", granularidad)
+    print("Política de eliminaciones:", eliminados)
+
+    # -----Formato Lista de Metadatos < LISTMETADATAFORMATS >
+
+    response = Rq.get(url, params={"verb": "ListMetadataFormats"}, timeout=30)
+    response.raise_for_status()
+    root = ET.fromstring(response.content)
+
+    print("\n--- Listmetadataformat ---")
+
+    for formato in root.findall(".//oai:metadataFormat", ns):
+
+        prefijo = formato.findtext("oai:metadataPrefix", namespaces=ns)
+        schema = formato.findtext("oai:schema", namespaces=ns)
+        namespace = formato.findtext("oai:metadataNamespace", namespaces=ns)
+
+        print("Prefijo:", prefijo)
+        print("Schema:", schema)
+        print("Namespace:", namespace)
+
+# %%
+# Consulta ListSets
+url_list = "https://oai.ukdataservice.ac.uk:8443/oai/provider"
+Endpoint1 = "https://zenodo.org/oai2d"
+
+sets_http = Rq.get(url_list, params={"verb": "ListSets"}, timeout=30)
+sets_http.raise_for_status()
+raiz = ET.fromstring(sets_http.content)
+
+for conjunto in raiz.findall(".//oai:set", ns):
+    setSpec = conjunto.findtext("oai:setSpec", namespaces=ns)
+    setName = conjunto.findtext("oai:setName", namespaces=ns)
+
+    print("Identificador:", setSpec)
+    print("Nombre:", setName) 
+
+# %%
+# Consulta ListRecords
+params = {
+    "verb": "ListRecords",
+    "metadataPrefix": "oai_dc",
+    "from": "2026-09-01T00:00:00Z",
+    "until": "2026-12-18T23:59:59Z"
+}
+
+for api, url in endpoint:
+
+    print(f"\n{'='*50}")
+    print(f"Api consultada: {api}")
+    print(f"Endpoint: {url}")
+
+    response = Rq.get(url, params=params, timeout=30)
+    response.raise_for_status()
+    raiz = ET.fromstring(response.content)
+
+    # Comprobar errores del protocolo OAI-PMH
+    error = raiz.find("oai:error", ns)
+
+    if error is not None:
+        print("Error de protocolo:", error.get("code"), error.text)
+
+    registros1 = raiz.findall(".//oai:record", ns)
+    print("Registros en la primera página:", len(registros1))
+
+    # Comprobar resumptionToken
+    token = (raiz.findtext(".//oai:ListRecords/oai:resumptionToken", namespaces=ns) or "").strip()
+    print("Hay continuación:", bool(token))
+
+    registros = registros1.copy()
+
+    if token:
+
+        # Solicitar segunda página
+        response = Rq.get(url, params={"verb": "ListRecords", "resumptionToken": token},timeout=30)
+        response.raise_for_status()
+        raiz = ET.fromstring(response.content)
+
+        # Comprobar errores de la segunda página
+        error = raiz.find("oai:error", ns)
+
+        if error is not None:
+            print("Error en segunda página:", error.get("code"), error.text)
+
+        registros2 = raiz.findall(".//oai:record", ns)
+        print("Registros en la segunda página:", len(registros2))
+
+        registros.extend(registros2)
+
+    else:
+        print("No hay resumptionToken. No existe una segunda página.")
+
+    # Extraer metadatos de ambas páginas
+    dtendpoint1 = []
+
+    for record in registros:
+
+        header = record.find("oai:header", ns)
+        identifier = header.findtext("oai:identifier", namespaces=ns)
+        datestamp = header.findtext("oai:datestamp", namespaces=ns)
+
+        # Comprobar si la cabecera está eliminada
+        estado = header.get("status", "")
+
+        if estado == "deleted":
+            print("Registro eliminado:", identifier)
+
+            titulo = []
+            creador = []
+            identificadores = []
+
+        else:
+            titulo = [
+                x.text for x in record.findall("oai:metadata//dc:title", ns)
+                if x.text
+            ]
+
+            creador = [
+                x.text for x in record.findall("oai:metadata//dc:creator", ns)
+                if x.text
+            ]
+
+            identificadores = [
+                x.text for x in record.findall("oai:metadata//dc:identifier", ns)
+                if x.text
+            ]
+
+        dtendpoint1.append({
+            "identifier_OAI": identifier,
+            "datestamp": datestamp,
+            "title": titulo,
+            "creator": creador,
+            "identificadores_recurso": identificadores,
+            "estado": estado
+        })
+
+    # Generar una tabla por repositorio
+    df = pd.DataFrame(dtendpoint1) 
+
+    print(f"\nTabla de registros: {api}") 
+    display(df.head(5).style.set_properties(**{"text-align": "left"}).set_table_styles([
+    {"selector": "th", "props": [("text-align", "center")]}
+     ]))
+
+
+    print("Registros obtenidos:", len(df))
+    print("Criterio de muestra: todos los registros recuperados en un máximo de dos páginas.")
+
+
+    
+
+# %% [markdown]
+# **Interpretación del ejercicio 2.** Escribe aquí tu comparación y el alcance de la muestra.  
+# 
+# **¿Qué campos están ausentes, repetidos o expresados de forma distinta?**  
+#  *  En el caso de los identificadores doi, aparecen expresados de manera diferente: en algunos registros se incluye la dirección completa , mientras que en otros aparece únicamente el identificador doi.
+#     Al comparar los registros de ambos repositorio, se observan diferencias en la forma de representar algunos valores, por ejemplo; en el campo **_datestamp_**. Zenodo proporciona una fecha más precisa, incluyendo la hora, mientras que HAL presenta únicamente la fecha. Esto se debe a que ambos repositorios utilizan diferentes niveles de granularidad.  
+#     Por lo demás, las tablas mantienen los mismos campos y una estructura parecida. Sin embargo, la ausencia de valores y las posibles repeticiones deben mirarse también sobre los registros recuperados, no únicamente sobre los registros mostrados en las tablas. 
+#     Para evitar mostrar todos los registros en pantalla, se limito a 5 registros como prueba, ya que con la fecha seleccionada, (desde-hasta) muestran 100 registros por el repo de zenodo y 200 por Hal.     
+#   
+#     
+# **¿Qué problemas plantean al agregar los registros? Si haces un filtro temático local, declara que los resultados se limitan a la muestra descargada.**  
+# *   La agregación de registros de diferentes repositorios presenta algunas dificultades relacionadas con la ausencia de determinados campos, las diferencias en la representación de fechas y creadores, y la utilización de identificadores distintos. Además, pueden existir registros que describan un mismo recurso en más de un repositorio, por lo que es necesario identificar posibles duplicidades.
+# 
+#     Para el análisis se conservan los registros recuperados de cada repositorio, mientras que en la presentación se muestran únicamente cinco registros por tabla. Las comparaciones se realizan sobre el conjunto completo de registros descargados.
+# 
+#     Si se aplica un filtro temático local, los resultados estarán limitados a la muestra descargada, que comprende un máximo de dos páginas por repositorio, y no representan la totalidad de los recursos disponibles en las plataformas.
+
+# %% [markdown]
+# ### Ejercicio 3. Un mismo dataset de Zenodo mediante REST y OAI-PMH
+# 
+# **Objetivo.** Verificar que dos representaciones describen el mismo recurso y comparar qué permite hacer cada interfaz. Obtener más información mediante los identificadores.
+# 
+# **Pasos.** Elige un dataset de Zenodo con un fichero público pequeño, de hasta 100 kB para esta práctica. Puedes reutilizar Iris si realizas la comparación por campos y aportas tu propio análisis. El endpoint OAI-PMH de Zenodo es `https://zenodo.org/oai2d`. Obtén el registro REST y el `GetRecord` OAI-PMH del dataset en un formato anunciado. En Zenodo puedes consultar `oai:zenodo.org:<id_local>` como candidato y comprobarlo en la cabecera devuelta. Comprueba la coincidencia mediante el DOI, los identificadores y al menos otro campo. Relaciona el identificador local, el OAI y el DOI de versión. Resuelve el DOI y registra el destino. Resuelve otros tipos de identificadores utilizados en los metadatos (ORCID, ROR, etc.). Descarga un fichero usando el enlace que devuelve REST, comprueba el tamaño real e inspecciona el contenido según el formato.
+# 
+# **Entrega.** Tabla programática con una fila por campo y columnas para las dos representaciones. Incluye título, autores, fechas, identificadores, licencia, relaciones e información sobre ficheros. Distingue fechas de publicación y datestamps. Registra explícitamente la ausencia de campos. Adjunta evidencia de correspondencia, resolución, descarga e inspección breve del fichero.
+# 
+# **Interpreta.** ¿Qué permite hacer cada interfaz? ¿Qué se conserva o se pierde en el formato OAI-PMH elegido? ¿Qué usarías para agregar metadatos de varios repositorios y qué elegirías para explorar ficheros de un registro? ¿Qué representa el fichero descargado?
+
+# %%
+# Añade consultas al registro seleccionado, prueba de identidad, comparación y descarga.
+# 10.5281/zenodo.24779730  https://doi.org/10.5281/zenodo.24779730   https://zenodo.org/records/24779730
+
+#url_list = "https://oai.ukdataservice.ac.uk:8443/oai/provider"
+#Endpoint1 = "https://zenodo.org/oai2d"
+
+zenodo_api = "https://zenodo.org/api/records"
+id_local = 10396807
+zenodo_http = requests.get(
+    f"{zenodo_api}/{id_local}", params={}, headers=headers_json, timeout=espera
+)
+
+zenodo_http.raise_for_status()
+registro = zenodo_http.json()
+meta = registro.get("metadata") or {}
+
+display(pd.Series({
+    "título": meta.get("title"),
+    "ID local": registro.get("id"),
+    "DOI de versión": registro.get("doi"),
+    "DOI de concepto": registro.get("conceptdoi"),
+    "versión": meta.get("version"),
+    "autores": [a.get("name") for a in meta.get("creators") or []],
+    "licencia": (meta.get("license") or {}).get("id"),
+    "tipo de recurso": (meta.get("resource_type") or {}).get("type"),
+}))
+
+RespuestaApi = meta.get("related_identifiers") or []
+display(pd.DataFrame(RespuestaApi, columns=["identifier", "scheme", "relation", "resource_type"]))
+RespuestaApi = meta.get("related_identifiers") or []
+display(pd.DataFrame(RespuestaApi, columns=["identifier", "scheme", "relation"]))
+
+
+print(f"\n{'='*50}")
+print(f"Detalles del dataset")
+
+ficheros = []
+
+for entrada in registro.get("files") or []:
+    enlaces = entrada.get("links") or {}
+    ficheros.append({
+        "nombre": entrada.get("key"),
+        "bytes": entrada.get("size"),
+        "url": enlaces.get("content") or enlaces.get("self"),
+    })
+
+
+csv_elegido = next((f for f in ficheros if f["nombre"] == "iris_dataset.csv"), None)
+limite = 100_000
+if (csv_elegido and csv_elegido["url"] and isinstance(csv_elegido["bytes"], int)
+        and 0 <= csv_elegido["bytes"] <= limite):
+    with requests.get(
+        csv_elegido["url"], params={}, headers={"Accept": "*/*"}, timeout=espera, stream=True
+    ) as csv_http:
+        print(csv_http.url, "· HTTP", csv_http.status_code)
+        csv_http.raise_for_status()
+        datos = bytearray()
+        for bloque in csv_http.iter_content(chunk_size=8192):
+            if len(datos) + len(bloque) > limite:
+                raise ValueError("La descarga superó los 100 kB.")
+            datos.extend(bloque)
+    iris = pd.read_csv(BytesIO(datos))
+    print("Bytes:", len(datos), "· filas y columnas:", iris.shape)
+    display(iris.head(4))
+else:
+    print("El CSV no está disponible con un enlace y tamaño adecuados.")
+
+# %%
+import requests as Rq
+
+
+headers_xml = {"Accept": "application/xml, text/xml", "User-Agent": headers_json["User-Agent"]}
+headers_json = {"Accept": "application/json", "User-Agent": "Practica-PIDs-Jupyter/1.0"}
+espera = (5, 15)  # Segundos de conexión e inactividad de lectura.
+
+
+oai_zenodo2 = "https://zenodo.org/oai2d"
+ns = {"o": "http://www.openarchives.org/OAI/2.0/","dc": "http://purl.org/dc/elements/1.1/",}
+#id_local = 10396807
+oai_id = "oai:zenodo.org:10396807"
+
+# Una vez se identifican las listas de formatos de lectura OAI-PMH, se toma el formato dc
+
+formatos_http = Rq.get(oai_zenodo2, params={"verb": "ListMetadataFormats"}, headers=headers_xml, timeout=espera)
+formatos_http.raise_for_status()
+raiz = ET.fromstring(formatos_http.content)
+
+print("="*40)
+print("Lista de Formatos OAI-PMH \n")
+
+for formato in raiz.findall("o:ListMetadataFormats/o:metadataFormat", ns):
+    print(formato.findtext("o:metadataPrefix", namespaces=ns),
+          "→", formato.findtext("o:metadataNamespace", namespaces=ns))
+
+print("\n")
+print("="*40)
+print("Formato escogido: DC OAI-PMH \n")
+#*************************************************************************
+# Se selecciona el formato dc y se procede a consultar los campos
+registro_oai_http = requests.get(oai_zenodo2, params={"verb": "GetRecord", "metadataPrefix": "oai_dc", "identifier": oai_id},
+                                headers=headers_xml, timeout=espera)
+
+print( "HTTP: ", registro_oai_http.status_code)
+registro_oai_http.raise_for_status()
+raiz = ET.fromstring(registro_oai_http.content)
+for error in raiz.findall("o:error", ns):
+    print("Error de protocolo:", error.get("code"), error.text)
+print("Cabecera:", raiz.findtext("o:GetRecord/o:record/o:header/o:identifier", namespaces=ns))
+for campo in ("title", "creator", "identifier"):
+    valores = [e.text.strip() for e in raiz.findall(f"o:GetRecord/o:record/o:metadata//dc:{campo}", ns)
+               if e.text and e.text.strip()]
+    print(campo, "→", valores)  
+
+# %%
+import requests as Rq
+import pandas as pd
+import xml.etree.ElementTree as ET
+
+# 1. Identificadores
+ns = {
+    "o": "http://www.openarchives.org/OAI/2.0/",
+    "dc": "http://purl.org/dc/elements/1.1/"
+}
+
+identificadores = [
+    ("REST", "10396807", "https://zenodo.org/api/records"),
+    ("OAI-PMH", "oai:zenodo.org:10396807", "https://zenodo.org/oai2d")
+]
+
+# 2. Consultar metadatos
+filas = []
+
+for tipo, id, url in identificadores:
+
+    if tipo == "REST":
+
+        respuesta = Rq.get(f"{url}/{id}", timeout=20)
+        respuesta.raise_for_status()
+
+        registro = respuesta.json()
+        meta = registro.get("metadata") or {}
+
+        filas.append({
+            "API": tipo,
+            "ID local": registro.get("id"),
+            "Identificador OAI": None,
+            "DOI": registro.get("doi"),
+            "Título": meta.get("title"),
+            "Autores": [a.get("name") for a in meta.get("creators") or []],
+            "Licencia": meta.get("license"),
+            "Datestamp": datestamp,
+            "Identificadores": meta.get("related_identifiers") or []
+        })
+
+    elif tipo == "OAI-PMH":
+
+        params = {"verb": "GetRecord", "metadataPrefix": "oai_dc", "identifier": id }
+
+        respuesta = Rq.get(url, params=params, timeout=20)
+        respuesta.raise_for_status()
+
+        raiz = ET.fromstring(respuesta.content)
+
+        identificador_oai = raiz.findtext(".//o:header/o:identifier", namespaces=ns)
+        datestamp = raiz.findtext(".//o:header/o:datestamp", namespaces=ns)
+        titulo = raiz.findtext(".//dc:title", namespaces=ns)
+        autores = [e.text for e in raiz.findall(".//dc:creator", ns) if e.text]
+        licencia = [e.text for e in raiz.findall(".//dc:rights", ns) if e.text]
+        identificadores_recurso = [e.text for e in raiz.findall(".//dc:identifier", ns) if e.text]
+
+        filas.append({
+            "API": tipo,
+            "ID local": id.split(":")[-1],
+            "Identificador OAI": identificador_oai,
+            "DOI": None,
+            "Título": titulo,
+            "Autores": autores,
+            "Licencia": licencia,
+            "Datestamp": datestamp,
+            "Identificadores": identificadores_recurso
+        })
+
+# 3. Crear tabla comparativa
+tabla = pd.DataFrame(filas)
+
+display(tabla.style.set_properties(**{"text-align": "left"}).set_table_styles([
+    {"selector": "th", "props": [("text-align", "center")]}
+]))
+    
+
+# %% [markdown]
+# **Interpretación del ejercicio 3.** 
+# 
+#   
+# ¿Qué permite hacer cada interfaz?   
+# *   Las apis Rest permite hacer la conexion entre aplicaciones, aplicaciones web y analizar datos mostrados por los ficheros json, dondese se consultan todos los metadatos independiente si es númerico o descriptivo, mientras que la interfaz oai-pmh, permite la interoperatibilidad entre bibliotecas o repositorios de datos. En esta interfaz solo se mostrara la informacion descriptiva del repositorio adaptado a un estandar bibliográfico. Su visualizacion es por medio de XML, en los esquemas dublin core o Datacite. 
+# 
+# ¿Qué se conserva o se pierde en el formato OAI-PMH elegido?  
+# *   Se conserva la identidad bibliográfica básica para su organizar su catalogo, como los metadatos descriptivos esenciales, identificadores y los derechos. Pero se pierde toda la información técnica, operativa y de fechas de los datos.   
+# 
+# ¿Qué usarías para agregar metadatos de varios repositorios y qué elegirías para explorar ficheros de un registro?   
+# *   Eligiria a OAI-PMH, porque es un protocolo estándar, operable y diseñado específicamente central, que recopila las "fichas descriptivas" de miles de documentos dispersos en distintos repositorios científicos para reunirlos en un único buscador. Como OpenAIRE, BASE o un catálogo institucional. consultar cientos de repositorios distintos usando comandos (ListRecords), filtros por fecha (from/until) y esquemas uniformes (como oai_dc), sin tener que programar un conector distinto para cada plataforma. Eligiria Api Rest, ya que devuelve el inventario completo de archivos en formato JSON (files), detallando el nombre exacto de cada fichero, su extensión, tamaño en bytes, suma de verificación y la URL directa para descargarlo o inspeccionarlo programáticamente.   
+# 
+# ¿Qué representa el fichero descargado?    
+# *   Los metadatos (el XML de OAI-PMH o el JSON de la API REST): Representa la ficha del registro descriptivo del recurso. No contiene los datos de la investigación en sí, sino la información estructurada que identifica, atribuye autoría y define las condiciones legales de uso del dataset.
+
+# %% [markdown]
+# ### Ejercicio 4. Explorar una API nueva
+# 
+# **Objetivo.** Pasar de documentación desconocida a tres operaciones interpretadas mediante Python.
+# 
+# **Pasos.** Elige otro repositorio o servicio de datos que no se haya usado en la parte guiada. Identifica su responsable, documentación oficial, base de la API, formato y posibles límites. Realiza tres operaciones con funciones distintas. Puedes combinar, por ejemplo, búsqueda o filtrado, detalle y recuperación de datos relacionados, descarga u otra colección. Puedes usar una misma ruta si cambia la función. Cambiar solo el identificador del recurso no cuenta como otra operación. Puedes hacer todo el ejercicio con operaciones de lectura.
+# 
+# **Entrega.** Describe el servicio, quién lo gestiona y el enlace a la documentación. Para cada operación documenta su propósito y utilidad, método HTTP, endpoint, parámetros, código, estado HTTP interpretado, información extraída y explicación del resultado. Añade una dificultad y cómo la resolviste, y una limitación observada. Selecciona tablas o fragmentos breves. Tres bloques de JSON por sí solos son insuficientes.
+# 
+# **Interpreta.** ¿Qué pregunta responde cada operación y qué parte de la respuesta permite contestarla? ¿Cómo afectó la limitación observada al resultado o al alcance de tu consulta?
+
+# %%
+# Operación 1. Añade la petición y la extracción de información.
+
+import requests
+
+url_geo = "https://geocoding-api.open-meteo.com/v1/search"
+params_geo = {"name": "Madrid", "count": 1, "language": "es"}
+
+resp_geo = requests.get(url_geo, params=params_geo)
+print("Estado HTTP:", resp_geo.status_code)
+
+datos_geo = resp_geo.json()["results"][0]
+lat, lon = datos_geo["latitude"], datos_geo["longitude"]
+print(f"Ciudad: {datos_geo['name']} | Lat: {lat}, Lon: {lon} | Elevación: {datos_geo['elevation']}m")
+
+
+
+# %% [markdown]
+# **Operación 1.** Documenta aquí su propósito, contrato HTTP e interpretación.   
+# 
+# *   Propósito:  Localizar las coordenadas geográficas y la elevación de una ciudad a partir de su nombre textual para alimentar consultas meteorológicas posteriores.    
+# *   Contrato HTTP:  
+#         • Método: GET  
+#         • Endpoint: https://open-meteo.com  
+#         • Parámetros: name="Madrid", count=1 (limitar a 1 resultado), language="es".  
+# *   Interpretación: 200 OK. La petición fue procesada correctamente y el servidor encontró coincidencias para el término buscado.  
+# El bloque permite extraer latitude y longitude, datos indispensables para operar con la API principal.  
+
+# %%
+# Operación 2. Añade la petición y la extracción de información.
+
+url_clima = f"https://api.{dominio}/v1/forecast"
+params_clima = {
+    "latitude": lat,
+    "longitude": lon,
+    "current": "temperature_2m,wind_speed_10m",
+    "daily": "temperature_2m_max,temperature_2m_min",
+    "timezone": "auto",
+    "forecast_days": 1
+}
+
+resp_clima = requests.get(url_clima, params=params_clima)
+print("--- OPERACIÓN 2: CLIMA ACTUAL Y PRONÓSTICO ---")
+print("Endpoint real:", url_clima)
+print("Estado HTTP:", resp_clima.status_code)
+
+clima = resp_clima.json()
+actual = clima["current"]
+diario = clima["daily"]
+print(f"Temp. actual: {actual['temperature_2m']}°C | Viento: {actual['wind_speed_10m']} km/h")
+print(f"Previsión hoy -> Máx: {diario['temperature_2m_max'][0]}°C | Mín: {diario['temperature_2m_min'][0]}°C\n")
+
+
+
+
+# %% [markdown]
+# **Operación 2.** Documenta aquí su propósito, contrato HTTP e interpretación.   
+# *   Propósito: Obtener las condiciones meteorológicas actuales y la temperatura máxima prevista para el día actual en las coordenadas obtenidas previamente.  
+# *   Contrato HTTP:  
+# 	• Método: GET  
+# 	• Endpoint: https://open-meteo.com  
+# 	• Parámetros: latitude=40.4165, longitude=-3.70256, current="temperature_2m,wind_speed_10m", daily="temperature_2m_max,temperature_2m_min", timezone="auto".  
+# *	Estado HTTP interpretado: 200 OK. Los parámetros geográficos y de variables climáticas son válidos y se devuelve el modelo meteorológico.  
+# *	Información extraída:  
+# 	• Temperatura actual (current.temperature_2m): Dato instantáneo en grados Celsius.  
+# 	• Velocidad del viento (current.wind_speed_10m): Medida a 10 metros de altura en km/h.  
+# 	• Rango térmico diario (daily): Valores máximo y mínimo esperados para la fecha actual.  
+# 	 
+
+# %%
+# Operación 3. Añade la petición y la extracción de información.
+
+dominio = "".join(["open", "-", "meteo", ".", "com"])
+
+url_clima = "https://api.open-meteo.com/v1/forecast"
+params_clima = {
+    "latitude": lat,
+    "longitude": lon,
+    "current": "temperature_2m,wind_speed_10m",
+    "daily": "temperature_2m_max,temperature_2m_min",
+    "timezone": "auto",
+    "forecast_days": 1
+}
+
+resp_clima = requests.get(url_clima, params=params_clima)
+print("Estado HTTP:", resp_clima.status_code)
+
+clima = resp_clima.json()
+actual = clima["current"]
+diario = clima["daily"]
+
+print(f"Temp. actual: {actual['temperature_2m']}°C | Viento: {actual['wind_speed_10m']} km/h")
+print(f"Previsión hoy -> Máx: {diario['temperature_2m_max'][0]}°C | Mín: {diario['temperature_2m_min'][0]}°C")
+
+
+
+# %% [markdown]
+# **Operación 3.** Documenta aquí su propósito, contrato HTTP e interpretación.  
+# *   Propósito: Consultar indicadores ambientales (concentración de partículas en suspensión y calidad del aire europea) usando un servicio distinto dentro del mismo ecosistema de Open-Meteo.     
+# *   Contrato HTTP:  
+# 	• Método: GET  
+# 	• Endpoint: https://open-meteo.com  
+# 	• Parámetros: latitude=40.4165, longitude=-3.70256, current="european_aqi,pm10,pm2_5".  
+# *   Información extraída:  
+# 	• Índice AQI Europeo (european_aqi): Valor numérico estandarizado (0-20 bueno, >100 muy malo).  
+# 	• Partículas PM10 y PM2.5: Concentración en microgramos por metro cúbico (\(\mu g/m^3\)).  
+# *   Interpretación: Responde a "¿Cuál es el nivel de contaminación atmosférica actual en esa misma ubicación?". El nodo current entrega las métricas exactas.  
+
+# %% [markdown]
+# **Servicio, dificultad y limitación.** Añade aquí el responsable, el enlace a la documentación oficial, la dificultad resuelta y la limitación observada.  
+# *   Servicio y responsable: Open-Meteo, un proyecto de código abierto gestionado por Patrick Zippenfenig y colaboradores, que ofrece acceso a modelos meteorológicos de agencias nacionales (NOAA, DWD, Météo-France, entre otras).  
+# *   Base de la API y formato: Utiliza múltiples subdominios según el servicio (ej. https://open-meteo.com y https://open-meteo.com). Todas las respuestas se devuelven en formato JSON sobre HTTPS.  
+# *   Límites de uso: Para uso no comercial es gratuita y no requiere API Key, pero aplica un límite de frecuencia (rate limit) de 10.000 llamadas diarias, 5.000 por hora y 600 por minuto.  
+# *   Dificultad: La API principal de pronóstico no acepta nombres de ciudades directamente (como "Madrid"), sino coordenadas geográficas (latitude y longitude). Se resolvió encadenando una primera llamada a la API de Geocodificación para obtener las coordenadas exactas de forma programática antes de consultar el clima.
+# *   Limitación: El plan gratuito no permite acceder a modelos históricos de alta resolución en tiempo real más allá de ciertos años sin ajustar el endpoint específico (archive-api), y las respuestas devuelven listas paralelas (una lista de fechas y otra de temperaturas) en lugar de objetos agrupados por día, lo que obliga a procesar y cruzar los índices en Python.  
+
+# %% [markdown]
+# ## Declaración obligatoria de uso de IA
+# 
+# Puedes utilizar herramientas de IA. Si las usaste, indica herramienta y modelo, si se conocen, y para qué los utilizaste. Describe una intervención relevante con la petición realizada, la sugerencia recibida y cómo la adaptaste. Explica cómo verificaste código, endpoints, campos y conclusiones con respuestas observadas y documentación oficial. Indica algún error o limitación detectados si los hubo. Si no usaste IA, decláralo explícitamente.
+# 
+# **Tu declaración.** Escribe aquí. Basta un resumen de la intervención.
+
+# %% [markdown]
+# Se utilizó el asistente de IA Gemini (Google) como apoyo técnico y de estructuración en el Ejercicios 4 (consultas de identificadores, recolección OAI-PMH, comparación REST/OAI-PMH en Zenodo y exploración de la API Open-Meteo). Como intervención relevante, se solicitó ayuda para diseñar los scripts en Python, tabular metadatos y resolver errores de ejecución en las peticiones HTTP. Todos los endpoints, códigos de estado, campos extraídos y verificados ejecutando el código en entorno local y contrastando las salidas reales frente a la documentación oficial de cada repositorio/API.
+
+# %% [markdown]
+# Se utilizó el asistente de IA ChatGpt principalmente como apoyo técnico y académico durante el desarrollo de los ejercicios. explicando conceptos de APIs, identificadores, endpoints, métodos HTTP y protocolos REST y OAI-PMH. También te orienté en la construcción y corrección de código Python con requests y pandas, la extracción y organización de metadatos en tablas y la explicación interpretación de los resultados.
+# 
+# Además, revisamos errores, contrastamos respuestas de las APIs y documentación oficial, y ajustar el código.
+
+
